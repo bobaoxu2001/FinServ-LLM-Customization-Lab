@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -29,6 +30,19 @@ class RetrievedChunk:
     score: float
 
 
+class PolicyRetriever(Protocol):
+    backend: str
+
+    def retrieve(self, query: str, k: int = 4) -> list[RetrievedChunk]: ...
+
+
+def _limit(query: str, k: int, chunks: list[Chunk]) -> int:
+    """Bound both search engines before encoding or allocating result buffers."""
+    if type(k) is not int or k < 1:
+        raise ValueError("k must be a positive integer")
+    return min(k, len(chunks)) if query.strip() else 0
+
+
 class TfidfRetriever:
     backend = "tfidf-cosine"
 
@@ -38,10 +52,16 @@ class TfidfRetriever:
         self.matrix = self.vectorizer.fit_transform([c.text for c in chunks])
 
     def retrieve(self, query: str, k: int = 4) -> list[RetrievedChunk]:
+        k = _limit(query, k, self.chunks)
+        if not k:
+            return []
         qv = self.vectorizer.transform([query])
         sims = cosine_similarity(qv, self.matrix)[0]
-        order = np.argsort(sims)[::-1][:k]
-        return [RetrievedChunk(chunk=self.chunks[i], score=float(sims[i])) for i in order]
+        order = np.argsort(-sims, kind="stable")[:k]
+        return [
+            RetrievedChunk(chunk=self.chunks[i], score=float(sims[i]))
+            for i in order if sims[i] > 0
+        ]
 
 
 class FaissRetriever:  # pragma: no cover - optional dependency path
@@ -58,18 +78,25 @@ class FaissRetriever:  # pragma: no cover - optional dependency path
         self.index.add(np.asarray(emb, dtype="float32"))
 
     def retrieve(self, query: str, k: int = 4) -> list[RetrievedChunk]:
+        k = _limit(query, k, self.chunks)
+        if not k:
+            return []
         qv = self.model.encode([query], normalize_embeddings=True)
         scores, idx = self.index.search(np.asarray(qv, dtype="float32"), k)
         return [
             RetrievedChunk(chunk=self.chunks[i], score=float(s))
             for s, i in zip(scores[0], idx[0])
-            if i >= 0
+            if 0 <= i < len(self.chunks) and np.isfinite(s) and s > 0
         ]
 
 
-def build_retriever(policy_dir: str | Path, backend: str = "auto"):
+def build_retriever(policy_dir: str | Path, backend: str = "auto") -> PolicyRetriever:
     """Build the best available retriever over the policy KB."""
+    if backend not in {"faiss", "auto", "tfidf"}:
+        raise ValueError(f"Unknown retrieval backend: {backend}")
     chunks = build_chunks(policy_dir)
+    if not chunks:
+        raise ValueError("No indexable policy sections found")
     if backend in ("faiss", "auto"):
         try:
             return FaissRetriever(chunks)

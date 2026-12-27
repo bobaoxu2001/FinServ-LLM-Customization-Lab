@@ -133,6 +133,8 @@ class ClaudeGenerator:  # pragma: no cover - requires API key
         base = self._fallback.generate(
             narrative, product, issue, escalation_score, classifier_confidence, retrieved
         )
+        if not base.evidence:
+            return base
         snippets = "\n\n".join(
             f"[{i+1}] {e['doc_title']} — {e['section']}\n{e['text']}"
             for i, e in enumerate(base.evidence)
@@ -154,7 +156,7 @@ class ClaudeGenerator:  # pragma: no cover - requires API key
         return base
 
 
-def build_generator() -> TemplateGenerator:
+def build_generator() -> TemplateGenerator | ClaudeGenerator:
     """Claude if configured, deterministic templates otherwise."""
     if os.environ.get("ANTHROPIC_API_KEY"):
         try:

@@ -12,9 +12,9 @@ from pathlib import Path
 
 from src.models.baseline import BaselineClassifier
 from src.models.escalation import EscalationClassifier
-from src.models.transformer_classifier import load_if_available
-from src.rag.generator import build_generator
-from src.rag.retriever import build_retriever
+from src.models.transformer_classifier import TransformerClassifier, load_if_available
+from src.rag.generator import ClaudeGenerator, TemplateGenerator, build_generator
+from src.rag.retriever import PolicyRetriever, build_retriever
 
 ROOT = Path(__file__).resolve().parents[2]
 MODELS_DIR = ROOT / "artifacts" / "models"
@@ -35,28 +35,51 @@ class TriageResult:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class TriageModels:
+    """Artifact loading is separate from request execution and provider selection."""
+
+    product_baseline: BaselineClassifier
+    issue_baseline: BaselineClassifier
+    escalation: EscalationClassifier
+    product_transformer: TransformerClassifier | None = None
+    issue_transformer: TransformerClassifier | None = None
+
+    @classmethod
+    def load(cls, root: Path) -> TriageModels:
+        return cls(
+            product_baseline=BaselineClassifier.load(root / "baseline_product.joblib"),
+            issue_baseline=BaselineClassifier.load(root / "baseline_issue.joblib"),
+            escalation=EscalationClassifier.load(root / "escalation.joblib"),
+            product_transformer=load_if_available(root / "transformer" / "product"),
+            issue_transformer=load_if_available(root / "transformer" / "issue"),
+        )
+
+
 class TriagePipeline:
     def __init__(
         self,
         models_dir: str | Path = MODELS_DIR,
         policy_dir: str | Path = POLICY_DIR,
         retriever_backend: str = "auto",
+        *,
+        models: TriageModels | None = None,
+        retriever: PolicyRetriever | None = None,
+        generator: TemplateGenerator | ClaudeGenerator | None = None,
     ):
-        models_dir = Path(models_dir)
-        self.product_baseline = BaselineClassifier.load(models_dir / "baseline_product.joblib")
-        self.issue_baseline = BaselineClassifier.load(models_dir / "baseline_issue.joblib")
-        self.escalation = EscalationClassifier.load(models_dir / "escalation.joblib")
-
-        # Prefer fine-tuned transformers when artifacts + deps are present.
-        self.product_transformer = load_if_available(models_dir / "transformer" / "product")
-        self.issue_transformer = load_if_available(models_dir / "transformer" / "issue")
-
-        self.retriever = build_retriever(policy_dir, backend=retriever_backend)
-        self.generator = build_generator()
+        bundle = models if models is not None else TriageModels.load(Path(models_dir))
+        self.product_baseline = bundle.product_baseline
+        self.issue_baseline = bundle.issue_baseline
+        self.escalation = bundle.escalation
+        self.product_transformer = bundle.product_transformer
+        self.issue_transformer = bundle.issue_transformer
+        self.retriever = retriever if retriever is not None else build_retriever(policy_dir, backend=retriever_backend)
+        self.generator = generator if generator is not None else build_generator()
 
     @property
     def model_tier(self) -> str:
-        return "transformer" if self.product_transformer else "baseline"
+        active = (self.product_transformer is not None, self.issue_transformer is not None)
+        return "transformer" if all(active) else "mixed" if any(active) else "baseline"
 
     def triage(self, narrative: str, k: int = 4) -> TriageResult:
         t0 = time.perf_counter()
@@ -90,5 +113,9 @@ class TriagePipeline:
             agent_assist=asdict(assist),
             model_tier=self.model_tier,
             latency_ms=round(latency_ms, 1),
-            explanation=[[t, round(w, 4)] for t, w in self.product_baseline.explain(narrative)],
+            # A different model's feature weights cannot explain this prediction.
+            explanation=(
+                [[t, round(w, 4)] for t, w in self.product_baseline.explain(narrative)]
+                if self.product_transformer is None else []
+            ),
         )
